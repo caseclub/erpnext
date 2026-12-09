@@ -33,7 +33,7 @@ frappe.query_reports["Stock Ledger"] = {
 			get_data: function (txt) {
 				const company = frappe.query_report.get_filter_value("company");
 
-				return frappe.db.get_link_options("Warehouse", txt, {
+				return erpnext.utils.get_link_options("Warehouse", txt, {
 					company: company,
 				});
 			},
@@ -133,6 +133,13 @@ frappe.query_reports["Stock Ledger"] = {
 		}
 
 		return value;
+	},
+
+	onload: function (report) {
+		report.page.add_inner_button(__("View Stock Balance"), function () {
+			var filters = report.get_values();
+			frappe.set_route("query-report", "Stock Balance", filters);
+		});
 	},
 };
 

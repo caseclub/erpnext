@@ -82,13 +82,15 @@ class AccountingDimension(Document):
 			else:
 				frappe.throw(_("Company {0} is added more than once").format(frappe.bold(default.company)))
 
-	def after_insert(self):
+	def on_update(self):
 		if frappe.flags.in_test:
 			make_dimension_in_accounting_doctypes(doc=self)
 		else:
 			frappe.enqueue(
 				make_dimension_in_accounting_doctypes, doc=self, queue="long", enqueue_after_commit=True
 			)
+		frappe.flags.accounting_dimensions = None
+		frappe.flags.accounting_dimensions_details = None
 
 	def on_trash(self):
 		if frappe.flags.in_test:
@@ -102,10 +104,6 @@ class AccountingDimension(Document):
 
 		if not self.fieldname:
 			self.fieldname = scrub(self.label)
-
-	def on_update(self):
-		frappe.flags.accounting_dimensions = None
-		frappe.flags.accounting_dimensions_details = None
 
 
 def make_dimension_in_accounting_doctypes(doc, doclist=None):
@@ -209,8 +207,11 @@ def delete_accounting_dimension(doc):
 		frappe.clear_cache(doctype=doctype)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def disable_dimension(doc):
+	# toggle_disabling rewrites a Custom Field site-wide, so demand the write that configures dimensions
+	frappe.has_permission("Accounting Dimension", "write", throw=True)
+
 	if frappe.flags.in_test:
 		toggle_disabling(doc=doc)
 	else:
@@ -285,7 +286,6 @@ def get_dimension_with_children(doctype, dimensions):
 	return all_dimensions
 
 
-@frappe.whitelist()
 def get_dimensions(with_cost_center_and_project=False):
 	c = frappe.qb.DocType("Accounting Dimension Detail")
 	p = frappe.qb.DocType("Accounting Dimension")
@@ -309,8 +309,8 @@ def get_dimensions(with_cost_center_and_project=False):
 	if with_cost_center_and_project:
 		dimension_filters.extend(
 			[
-				{"fieldname": "cost_center", "document_type": "Cost Center"},
-				{"fieldname": "project", "document_type": "Project"},
+				frappe._dict({"fieldname": "cost_center", "document_type": "Cost Center"}),
+				frappe._dict({"fieldname": "project", "document_type": "Project"}),
 			]
 		)
 
@@ -320,6 +320,20 @@ def get_dimensions(with_cost_center_and_project=False):
 		default_dimensions_map[dimension.company][dimension.fieldname] = dimension.default_dimension
 
 	return dimension_filters, default_dimensions_map
+
+
+@frappe.whitelist()
+def get_dimensions_for_user(with_cost_center_and_project=False):
+	"""`get_dimensions` for client scripts, with defaults only for the companies the user can see.
+
+	`override_whitelisted_methods` sends calls to `get_dimensions` here.
+	"""
+	# raises PermissionError for users without access to Company, such as Website Users
+	companies = set(frappe.get_list("Company", pluck="name"))
+	dimension_filters, default_dimensions_map = get_dimensions(with_cost_center_and_project)
+	return dimension_filters, {
+		company: defaults for company, defaults in default_dimensions_map.items() if company in companies
+	}
 
 
 def create_accounting_dimensions_for_doctype(doctype):

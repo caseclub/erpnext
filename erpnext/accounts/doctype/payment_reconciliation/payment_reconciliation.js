@@ -22,14 +22,17 @@ erpnext.accounts.PaymentReconciliationController = class PaymentReconciliationCo
 		});
 
 		this.frm.set_query("receivable_payable_account", () => {
-			return {
-				filters: {
-					company: this.frm.doc.company,
-					is_group: 0,
-					account_type: frappe.boot.party_account_types[this.frm.doc.party_type],
-					root_type: this.frm.doc.party_type == "Customer" ? "Asset" : "Liability",
-				},
+			const filters = {
+				company: this.frm.doc.company,
+				is_group: 0,
+				account_type: frappe.boot.party_account_types[this.frm.doc.party_type],
+				root_type: this.frm.doc.party_type == "Customer" ? "Asset" : "Liability",
 			};
+			if (this.frm.doc.party_type === "Employee") {
+				filters.account_type = ["in", ["Receivable", "Payable"]];
+				filters.root_type = ["in", ["Asset", "Liability"]];
+			}
+			return { filters };
 		});
 
 		this.frm.set_query("default_advance_account", () => {
@@ -54,6 +57,22 @@ erpnext.accounts.PaymentReconciliationController = class PaymentReconciliationCo
 		});
 
 		this.frm.set_query("cost_center", () => {
+			return {
+				filters: {
+					company: this.frm.doc.company,
+					is_group: 0,
+				},
+			};
+		});
+		this.frm.set_query("cost_center", "payments", () => {
+			return {
+				filters: {
+					company: this.frm.doc.company,
+					is_group: 0,
+				},
+			};
+		});
+		this.frm.set_query("cost_center", "allocation", () => {
 			return {
 				filters: {
 					company: this.frm.doc.company,
@@ -318,11 +337,13 @@ erpnext.accounts.PaymentReconciliationController = class PaymentReconciliationCo
 					},
 					{
 						fieldtype: "HTML",
-						options: "<b> New Journal Entry will be posted for the difference amount </b>",
+						options: __(
+							"New Journal Entry will be posted for the difference amount. The Posting Date can be modified."
+						).bold(),
 					},
 				],
-				primary_action: () => {
-					const args = dialog.get_values()["allocation"];
+				primary_action: (values) => {
+					const args = values.allocation;
 
 					args.forEach((d) => {
 						frappe.model.set_value(
@@ -384,6 +405,16 @@ frappe.ui.form.on("Payment Reconciliation Allocation", {
 		let invoice = frm.doc.invoices.filter((x) => x.invoice_number == row.invoice_number);
 		// filter payment
 		let payment = frm.doc.payments.filter((x) => x.reference_name == row.reference_name);
+
+		let amount = payment[0].amount;
+		for (const d of frm.doc.allocation) {
+			if (row.reference_name == d.reference_name && amount) {
+				if (d.allocated_amount <= amount) {
+					d.amount = amount;
+					amount -= d.allocated_amount;
+				}
+			}
+		}
 
 		frm.call({
 			doc: frm.doc,

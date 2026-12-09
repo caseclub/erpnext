@@ -11,6 +11,7 @@ from erpnext.accounts.doctype.accounting_dimension.accounting_dimension import (
 )
 from erpnext.accounts.doctype.accounting_dimension_filter.accounting_dimension_filter import (
 	get_dimension_filter_map,
+	get_dimension_label,
 )
 from erpnext.accounts.doctype.gl_entry.gl_entry import (
 	validate_balance_type,
@@ -38,6 +39,7 @@ class PaymentLedgerEntry(Document):
 		amount_in_account_currency: DF.Currency
 		company: DF.Link | None
 		cost_center: DF.Link | None
+		project: DF.Link | None
 		delinked: DF.Check
 		due_date: DF.Date | None
 		finance_book: DF.Link | None
@@ -96,10 +98,11 @@ class PaymentLedgerEntry(Document):
 			account = key[1]
 
 			if self.account == account:
+				dimension_label = get_dimension_label(self.meta, dimension)
 				if value["is_mandatory"] and not self.get(dimension):
 					frappe.throw(
 						_("{0} is mandatory for account {1}").format(
-							frappe.bold(frappe.unscrub(dimension)), frappe.bold(self.account)
+							frappe.bold(dimension_label), frappe.bold(self.account)
 						),
 						MandatoryAccountDimensionError,
 					)
@@ -109,7 +112,7 @@ class PaymentLedgerEntry(Document):
 						frappe.throw(
 							_("Invalid value {0} for {1} against account {2}").format(
 								frappe.bold(self.get(dimension)),
-								frappe.bold(frappe.unscrub(dimension)),
+								frappe.bold(dimension_label),
 								frappe.bold(self.account),
 							),
 							InvalidAccountDimensionError,
@@ -119,7 +122,7 @@ class PaymentLedgerEntry(Document):
 						frappe.throw(
 							_("Invalid value {0} for {1} against account {2}").format(
 								frappe.bold(self.get(dimension)),
-								frappe.bold(frappe.unscrub(dimension)),
+								frappe.bold(dimension_label),
 								frappe.bold(self.account),
 							),
 							InvalidAccountDimensionError,
@@ -133,7 +136,6 @@ class PaymentLedgerEntry(Document):
 				account_type == "Profit and Loss"
 				and self.company == dimension.company
 				and dimension.mandatory_for_pl
-				and not dimension.disabled
 			):
 				if not self.get(dimension.fieldname):
 					frappe.throw(
@@ -146,7 +148,6 @@ class PaymentLedgerEntry(Document):
 				account_type == "Balance Sheet"
 				and self.company == dimension.company
 				and dimension.mandatory_for_bs
-				and not dimension.disabled
 			):
 				if not self.get(dimension.fieldname):
 					frappe.throw(

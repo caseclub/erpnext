@@ -3,6 +3,7 @@
 
 
 from datetime import datetime
+from unittest.mock import patch
 
 import frappe
 from frappe import qb
@@ -16,7 +17,11 @@ from erpnext.accounts.doctype.payment_entry.test_payment_entry import create_pay
 from erpnext.accounts.doctype.purchase_invoice.test_purchase_invoice import make_purchase_invoice
 from erpnext.accounts.doctype.sales_invoice.test_sales_invoice import create_sales_invoice
 from erpnext.accounts.party import get_party_account
-from erpnext.buying.doctype.purchase_order.test_purchase_order import prepare_data_for_internal_transfer
+from erpnext.accounts.utils import create_gain_loss_journal, get_linked_exchange_gain_loss_journal
+from erpnext.buying.doctype.purchase_order.test_purchase_order import (
+	create_purchase_order,
+	prepare_data_for_internal_transfer,
+)
 from erpnext.projects.doctype.project.test_project import make_project
 from erpnext.stock.doctype.item.test_item import create_item
 
@@ -26,6 +31,7 @@ def make_customer(customer_name, currency=None):
 		customer = frappe.new_doc("Customer")
 		customer.customer_name = customer_name
 		customer.customer_type = "Individual"
+		customer.customer_group = "Individual"
 
 		if currency:
 			customer.default_currency = currency
@@ -40,7 +46,7 @@ def make_supplier(supplier_name, currency=None):
 		supplier = frappe.new_doc("Supplier")
 		supplier.supplier_name = supplier_name
 		supplier.supplier_type = "Individual"
-		supplier.supplier_group = "All Supplier Groups"
+		supplier.supplier_group = "Services"
 
 		if currency:
 			supplier.default_currency = currency
@@ -1404,9 +1410,12 @@ class TestAccountsController(FrappeTestCase):
 		exc_je_for_si = self.get_journals_for(si.doctype, si.name)
 		exc_je_for_cr = self.get_journals_for(cr_note.doctype, cr_note.name)
 		self.assertNotEqual(exc_je_for_si, [])
-		self.assertEqual(len(exc_je_for_si), 2)
+		self.assertEqual(len(exc_je_for_si), 1)
 		self.assertEqual(len(exc_je_for_cr), 2)
-		self.assertEqual(exc_je_for_cr, exc_je_for_si)
+		self.assertCountEqual(
+			exc_je_for_cr,
+			exc_je_for_si + self.get_journals_for("Journal Entry", exc_je_for_si[0].parent),
+		)
 
 		si.reload()
 		self.assertEqual(si.outstanding_amount, 1)
@@ -1427,6 +1436,67 @@ class TestAccountsController(FrappeTestCase):
 		si.reload()
 		self.assertEqual(si.outstanding_amount, 2)
 		self.assert_ledger_outstanding(si.doctype, si.name, 160.0, 2.0)
+
+	def test_31_unreconcile_return_exchange_journal(self):
+		invoice = self.create_sales_invoice(rate=100, conversion_rate=85)
+		cr_note = self.create_sales_invoice(qty=-1, rate=100, conversion_rate=80, do_not_save=True)
+		cr_note.is_return = 1
+		cr_note.save().submit()
+		pr = self.create_payment_reconciliation()
+
+		def create_legacy_exchange(*args):
+			# Use the pre-upgrade references with normal journal creation and submission.
+			return create_gain_loss_journal(*args[:12], invoice.doctype, invoice.name, *args[14:])
+
+		for legacy in (True, False):
+			pr.get_unreconciled_entries()
+			pr.allocate_entries(
+				frappe._dict(
+					invoices=[row.as_dict() for row in pr.invoices if row.invoice_number == invoice.name],
+					payments=[row.as_dict() for row in pr.payments if row.reference_name == cr_note.name],
+				)
+			)
+			if legacy:
+				with patch(
+					"erpnext.accounts.doctype.payment_reconciliation.payment_reconciliation.create_gain_loss_journal",
+					create_legacy_exchange,
+				):
+					pr.reconcile()
+			else:
+				pr.reconcile()
+
+			(exchange_name,) = get_linked_exchange_gain_loss_journal(cr_note.doctype, cr_note.name, 1)
+			exchange = frappe.get_doc("Journal Entry", exchange_name)
+			journal_name = next(
+				row.parent
+				for row in self.get_journals_for(cr_note.doctype, cr_note.name)
+				if row.parent != exchange.name
+			)
+			self.assertEqual(exchange.total_debit, 500)
+			self.assertCountEqual(
+				[(row.reference_type, row.reference_name) for row in exchange.accounts],
+				[
+					(cr_note.doctype, cr_note.name),
+					(invoice.doctype, invoice.name) if legacy else ("Journal Entry", journal_name),
+				],
+			)
+			for doc in (invoice, cr_note):
+				self.assertEqual(doc.reload().outstanding_amount, 0)
+				self.assert_ledger_outstanding(doc.doctype, doc.name, 0, 0)
+
+			unreconcile = frappe.new_doc(
+				"Unreconcile Payment",
+				company=self.company,
+				voucher_type="Journal Entry",
+				voucher_no=journal_name,
+			)
+			unreconcile.add_references()
+			self.assertEqual(len(unreconcile.allocations), 2)
+			unreconcile.insert().submit()
+			self.assertEqual(exchange.reload().docstatus, 2)
+			self.assertFalse(frappe.db.exists("GL Entry", {"voucher_no": exchange.name, "is_cancelled": 0}))
+			self.assertEqual(invoice.reload().outstanding_amount, 100)
+			self.assertEqual(cr_note.reload().outstanding_amount, -100)
 
 	def test_40_cost_center_from_payment_entry(self):
 		"""
@@ -1551,9 +1621,12 @@ class TestAccountsController(FrappeTestCase):
 		exc_je_for_si = self.get_journals_for(si.doctype, si.name)
 		exc_je_for_cr_note = self.get_journals_for(cr_note.doctype, cr_note.name)
 		self.assertNotEqual(exc_je_for_si, [])
-		self.assertEqual(len(exc_je_for_si), 2)
+		self.assertEqual(len(exc_je_for_si), 1)
 		self.assertEqual(len(exc_je_for_cr_note), 2)
-		self.assertEqual(exc_je_for_si, exc_je_for_cr_note)
+		self.assertCountEqual(
+			exc_je_for_cr_note,
+			exc_je_for_si + self.get_journals_for("Journal Entry", exc_je_for_si[0].parent),
+		)
 
 		for x in exc_je_for_si + exc_je_for_cr_note:
 			with self.subTest(x=x):
@@ -1682,9 +1755,12 @@ class TestAccountsController(FrappeTestCase):
 		exc_je_for_si = self.get_journals_for(si.doctype, si.name)
 		exc_je_for_cr_note = self.get_journals_for(cr_note.doctype, cr_note.name)
 		self.assertNotEqual(exc_je_for_si, [])
-		self.assertEqual(len(exc_je_for_si), 2)
+		self.assertEqual(len(exc_je_for_si), 1)
 		self.assertEqual(len(exc_je_for_cr_note), 2)
-		self.assertEqual(exc_je_for_si, exc_je_for_cr_note)
+		self.assertCountEqual(
+			exc_je_for_cr_note,
+			exc_je_for_si + self.get_journals_for("Journal Entry", exc_je_for_si[0].parent),
+		)
 
 		for x in exc_je_for_si + exc_je_for_cr_note:
 			with self.subTest(x=x):
@@ -2258,3 +2334,218 @@ class TestAccountsController(FrappeTestCase):
 		self.assertRaises(frappe.ValidationError, si.save)
 		si.contact_person = customer_contact.name
 		si.save()
+
+	def test_discount_amount_not_mapped_repeatedly_for_sales_transactions(self):
+		"""
+		Test that additional discount amount is not copied repeatedly
+		when creating multiple delivery notes from a single sales order with discount_amount set
+		"""
+		from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
+		from erpnext.selling.doctype.sales_order.test_sales_order import make_sales_order
+
+		# Create a sales order with discount amount
+		so = make_sales_order(qty=10, rate=100, do_not_submit=True)
+		so.apply_discount_on = "Net Total"
+		so.discount_amount = 100
+		so.save()
+		so.submit()
+
+		# Create first delivery note from sales order (partial qty)
+		dn1 = make_delivery_note(so.name)
+		dn1.items[0].qty = 5
+		dn1.save()
+		dn1.submit()
+
+		# First delivery note should have full discount amount
+		self.assertEqual(dn1.discount_amount, 100)
+		self.assertEqual(dn1.grand_total, 400)
+
+		# Create second delivery note from the same sales order (remaining qty)
+		dn2 = make_delivery_note(so.name)
+		dn2.items[0].qty = 5
+		dn2.save()
+		dn2.submit()
+
+		# Second delivery note should have discount_amount set to 0
+		# because discount was already fully applied in first delivery note
+		self.assertEqual(dn2.discount_amount, 0)
+		self.assertEqual(dn2.grand_total, 500)
+
+	def test_discount_amount_not_mapped_repeatedly_for_purchase_transactions(self):
+		"""
+		Test that additional discount amount is not copied repeatedly
+		when creating multiple purchase receipts from a single purchase order with discount_amount set
+		"""
+		from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_receipt
+		from erpnext.buying.doctype.purchase_order.test_purchase_order import create_purchase_order
+
+		# Create a purchase order with discount amount
+		po = create_purchase_order(qty=10, rate=100, do_not_submit=True)
+		po.apply_discount_on = "Net Total"
+		po.discount_amount = 100
+		po.save()
+		po.submit()
+
+		# Create first purchase receipt from purchase order (partial qty)
+		pr1 = make_purchase_receipt(po.name)
+		pr1.items[0].qty = 5
+		pr1.save()
+		pr1.submit()
+
+		# First purchase receipt should have full discount amount
+		self.assertEqual(pr1.discount_amount, 100)
+		self.assertEqual(pr1.grand_total, 400)
+
+		# Create second purchase receipt from the same purchase order (remaining qty)
+		pr2 = make_purchase_receipt(po.name)
+		pr2.items[0].qty = 5
+		pr2.save()
+		pr2.submit()
+
+		# Second purchase receipt should have discount_amount set to 0
+		# because discount was already fully applied in first purchase receipt
+		self.assertEqual(pr2.discount_amount, 0)
+		self.assertEqual(pr2.grand_total, 500)
+
+	def test_discount_amount_partial_application_in_mapped_transactions(self):
+		"""
+		Test that discount amount is partially applied when some discount
+		has already been used in previous mapped transactions
+		"""
+		from erpnext.selling.doctype.sales_order.sales_order import make_sales_invoice
+		from erpnext.selling.doctype.sales_order.test_sales_order import make_sales_order
+
+		# Create a sales order with discount amount
+		so = make_sales_order(qty=10, rate=100, do_not_submit=True)
+		so.apply_discount_on = "Net Total"
+		so.discount_amount = 200
+		so.save()
+		so.submit()
+
+		self.assertEqual(so.discount_amount, 200)
+		self.assertEqual(so.grand_total, 800)
+
+		# Create first invoice with partial discount (manually set lower discount)
+		si1 = make_sales_invoice(so.name)
+		si1.items[0].qty = 5
+		si1.discount_amount = 50  # Partial discount application
+		si1.save()
+		si1.submit()
+
+		self.assertEqual(si1.discount_amount, 50)
+		self.assertEqual(si1.grand_total, 450)
+
+		# Create second invoice from the same sales order
+		si2 = make_sales_invoice(so.name)
+		si2.items[0].qty = 5
+		si2.save()
+		si2.submit()
+
+		# Second invoice should have remaining discount (200 - 50 = 150)
+		self.assertEqual(si2.discount_amount, 150)
+		self.assertEqual(si2.grand_total, 350)
+
+	def test_discount_amount_not_mapped_when_percentage_is_set(self):
+		"""
+		Test that discount amount is not adjusted when additional_discount_percentage
+		is set in the source document (as it will be recalculated based on percentage)
+		"""
+		from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
+		from erpnext.selling.doctype.sales_order.test_sales_order import make_sales_order
+
+		# Create a sales order with discount percentage instead of amount
+		so = make_sales_order(qty=10, rate=100, do_not_submit=True)
+		so.apply_discount_on = "Net Total"
+		so.additional_discount_percentage = 10  # 10% discount
+		so.save()
+		so.submit()
+
+		self.assertEqual(so.discount_amount, 100)  # 10% of 1000
+		self.assertEqual(so.grand_total, 900)
+
+		# Create delivery note from sales order
+		dn = make_delivery_note(so.name)
+		dn.items[0].qty = 5
+		dn.save()
+
+		# Delivery note should have discount amount recalculated based on percentage
+		# and not affected by the repeated mapping logic
+		self.assertEqual(dn.additional_discount_percentage, 10)
+		self.assertEqual(dn.discount_amount, 50)  # 10% of 500
+
+	def test_discount_amount_for_multiple_returns(self):
+		"""
+		Test that discount amount is correctly adjusted when multiple return invoices
+		are created against the same original invoice to prevent over-returning discount
+		"""
+		from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_sales_return
+
+		# Create original sales invoice with discount
+		si = create_sales_invoice(qty=10, rate=100, do_not_submit=True)
+		si.apply_discount_on = "Net Total"
+		si.discount_amount = 100
+		si.save()
+		si.submit()
+
+		# Create first return - Frappe will copy full discount by default, we need to adjust it
+		return_si_1 = make_sales_return(si.name)
+		return_si_1.items[0].qty = -6  # Return 6 out of 10 items
+		# Manually set discount to match the proportion (60% of discount)
+		return_si_1.discount_amount = -60
+		return_si_1.save()
+		return_si_1.submit()
+
+		self.assertEqual(return_si_1.discount_amount, -60)
+
+		# Create second return for remaining items
+		return_si_2 = make_sales_return(si.name)
+		return_si_2.items[0].qty = -4  # Return remaining 4 out of 10 items
+		return_si_2.save()
+
+		# Second return should only get remaining discount (100 - 60 = 40)
+		self.assertEqual(return_si_2.discount_amount, -40)
+
+	def test_company_linked_address(self):
+		from erpnext.crm.doctype.prospect.test_prospect import make_address
+		from erpnext.selling.doctype.sales_order.test_sales_order import make_sales_order
+
+		company_address = make_address(
+			address_title="Company", address_type="Shipping", address_line1="100", city="Mumbai"
+		)
+		company_address.append("links", {"link_doctype": "Company", "link_name": "_Test Company"})
+		company_address.save()
+
+		customer_shipping = make_address(
+			address_title="Customer", address_type="Shipping", address_line1="10"
+		)
+		customer_shipping.append("links", {"link_doctype": "Customer", "link_name": "_Test Customer"})
+		customer_shipping.save()
+
+		supplier_billing = make_address(address_title="Supplier", address_line1="2", city="Ahmedabad")
+		supplier_billing.append("links", {"link_doctype": "Supplier", "link_name": "_Test Supplier"})
+		supplier_billing.save()
+
+		po = create_purchase_order(do_not_save=True)
+		po.shipping_address = customer_shipping.name
+		self.assertRaises(frappe.ValidationError, po.save)
+		po.shipping_address = company_address.name
+		po.save()
+
+		po.billing_address = supplier_billing.name
+		self.assertRaises(frappe.ValidationError, po.save)
+		po.billing_address = company_address.name
+		po.reload()
+		po.save()
+
+		si = make_sales_order(do_not_save=1, do_not_submit=1)
+		si.dispatch_address_name = supplier_billing.name
+		self.assertRaises(frappe.ValidationError, si.save)
+		si.items[0].delivered_by_supplier = 1
+		si.items[0].supplier = "_Test Supplier"
+		si.save()
+
+		po = create_purchase_order(do_not_save=True)
+		po.shipping_address = customer_shipping.name
+		self.assertRaises(frappe.ValidationError, po.save)
+		po.items[0].delivered_by_supplier = 1
+		po.save()

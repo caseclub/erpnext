@@ -2,14 +2,6 @@
 // License: GNU General Public License v3. See license.txt
 
 frappe.ui.form.on("Rename Tool", {
-	onload: function (frm) {
-		return frappe.call({
-			method: "erpnext.utilities.doctype.rename_tool.rename_tool.get_doctypes",
-			callback: function (r) {
-				frm.set_df_property("select_doctype", "options", r.message);
-			},
-		});
-	},
 	refresh: function (frm) {
 		frm.disable_save();
 
@@ -26,6 +18,7 @@ frappe.ui.form.on("Rename Tool", {
 				method: "erpnext.utilities.doctype.rename_tool.rename_tool.upload",
 				args: {
 					select_doctype: frm.doc.select_doctype,
+					file_to_rename: frm.doc.file_to_rename,
 				},
 				freeze: true,
 				freeze_message: __("Scheduling..."),

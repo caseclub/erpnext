@@ -3,9 +3,6 @@
 frappe.provide("erpnext.integrations");
 
 frappe.ui.form.on("Bank", {
-	onload: function (frm) {
-		add_fields_to_mapping_table(frm);
-	},
 	refresh: function (frm) {
 		add_fields_to_mapping_table(frm);
 		frm.toggle_display(["address_html", "contact_html"], !frm.doc.__islocal);
@@ -19,7 +16,7 @@ frappe.ui.form.on("Bank", {
 		}
 		if (frm.doc.plaid_access_token) {
 			frm.add_custom_button(__("Refresh Plaid Link"), () => {
-				new erpnext.integrations.refreshPlaidLink(frm.doc.plaid_access_token);
+				new erpnext.integrations.refreshPlaidLink(frm.doc.name);
 			});
 		}
 	},
@@ -37,16 +34,16 @@ let add_fields_to_mapping_table = function (frm) {
 		});
 	});
 
-	frm.fields_dict.bank_transaction_mapping.grid.update_docfield_property(
-		"bank_transaction_field",
-		"options",
-		options
-	);
+	const grid = frm.fields_dict.bank_transaction_mapping?.grid;
+
+	if (grid) {
+		grid.update_docfield_property("bank_transaction_field", "options", options);
+	}
 };
 
 erpnext.integrations.refreshPlaidLink = class refreshPlaidLink {
-	constructor(access_token) {
-		this.access_token = access_token;
+	constructor(bank) {
+		this.bank = bank;
 		this.plaidUrl = "https://cdn.plaid.com/link/v2/stable/link-initialize.js";
 		this.init_config();
 	}
@@ -60,7 +57,7 @@ erpnext.integrations.refreshPlaidLink = class refreshPlaidLink {
 	async get_link_token_for_update() {
 		const token = frappe.xcall(
 			"erpnext.erpnext_integrations.doctype.plaid_settings.plaid_settings.get_link_token_for_update",
-			{ access_token: this.access_token }
+			{ bank: this.bank }
 		);
 		if (!token) {
 			frappe.throw(__("Cannot retrieve link token for update. Check Error Log for more information"));
@@ -116,7 +113,7 @@ erpnext.integrations.refreshPlaidLink = class refreshPlaidLink {
 				"There was an issue connecting to Plaid's authentication server. Check browser console for more information"
 			)
 		);
-		console.log(error);
+		console.error(error);
 	}
 
 	plaid_success(token, response) {

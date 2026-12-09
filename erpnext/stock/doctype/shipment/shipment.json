@@ -201,7 +201,7 @@
    "fieldname": "delivery_contact_name",
    "fieldtype": "Link",
    "label": "Contact",
-   "mandatory_depends_on": "eval: doc.delivery_from_type !== 'Company'",
+   "mandatory_depends_on": "eval: doc.delivery_to_type !== 'Company'",
    "options": "Contact"
   },
   {
@@ -382,6 +382,7 @@
    "print_hide": 1
   },
   {
+   "allow_on_submit": 1,
    "fieldname": "tracking_status",
    "fieldtype": "Select",
    "label": "Tracking Status",
@@ -440,7 +441,7 @@
  ],
  "is_submittable": 1,
  "links": [],
- "modified": "2025-02-20 16:55:20.076418",
+ "modified": "2026-11-05 17:14:11.369911",
  "modified_by": "Administrator",
  "module": "Stock",
  "name": "Shipment",

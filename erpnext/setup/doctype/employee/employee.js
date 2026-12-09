@@ -11,7 +11,13 @@ erpnext.setup.EmployeeController = class EmployeeController extends frappe.ui.fo
 			};
 		};
 		this.frm.fields_dict.reports_to.get_query = function (doc, cdt, cdn) {
-			return { query: "erpnext.controllers.queries.employee_query" };
+			return {
+				query: "erpnext.controllers.queries.employee_query",
+				filters: [
+					["status", "=", "Active"],
+					["name", "!=", doc.name],
+				],
+			};
 		};
 	}
 
@@ -119,7 +125,7 @@ frappe.tour["Employee"] = [
 	},
 	{
 		fieldname: "reports_to",
-		title: "Reports To",
+		title: __("Reports To"),
 		description: __(
 			"Here, you can select a senior of this Employee. Based on this, Organization Chart will be populated."
 		),

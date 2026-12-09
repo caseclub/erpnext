@@ -22,6 +22,17 @@ frappe.ui.form.on("Batch", {
 				frappe.set_route("query-report", "Stock Ledger");
 			});
 			frm.trigger("make_dashboard");
+
+			frm.add_custom_button(__("Recalculate Batch Qty"), () => {
+				frm.call({
+					method: "recalculate_batch_qty",
+					doc: frm.doc,
+					freeze: true,
+					callback: () => {
+						frm.reload_doc();
+					},
+				});
+			});
 		}
 	},
 	item: (frm) => {
@@ -59,6 +70,7 @@ frappe.ui.form.on("Batch", {
 					item_code: frm.doc.item,
 					for_stock_levels: for_stock_levels,
 					consider_negative_batches: 1,
+					ignore_reserved_stock: 1,
 				},
 				callback: (r) => {
 					if (!r.message) {
@@ -77,17 +89,18 @@ frappe.ui.form.on("Batch", {
 					// show
 					(r.message || []).forEach(function (d) {
 						if (d.qty != 0) {
+							const warehouse = frappe.utils.escape_html(d.warehouse);
 							$(`<div class='row' style='margin-bottom: 10px;'>
-								<div class='col-sm-3 small' style='padding-top: 3px;'>${d.warehouse}</div>
+								<div class='col-sm-3 small' style='padding-top: 3px;'>${warehouse}</div>
 								<div class='col-sm-3 small text-right' style='padding-top: 3px;'>${d.qty}</div>
 								<div class='col-sm-6'>
 									<button class='btn btn-default btn-xs btn-move' style='margin-right: 7px;'
 										data-qty = "${d.qty}"
-										data-warehouse = "${d.warehouse}">
+										data-warehouse = "${warehouse}">
 										${__("Move")}</button>
 									<button class='btn btn-default btn-xs btn-split'
 										data-qty = "${d.qty}"
-										data-warehouse = "${d.warehouse}">
+										data-warehouse = "${warehouse}">
 										${__("Split")}</button>
 								</div>
 							</div>`).appendTo(rows);

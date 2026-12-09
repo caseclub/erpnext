@@ -284,6 +284,7 @@ class TestTaxWithholdingCategory(FrappeTestCase):
 		for d in reversed(invoices):
 			d.cancel()
 
+	@change_settings("Accounts Settings", {"unlink_payment_on_cancellation_of_invoice": 1})
 	def test_tcs_on_unallocated_advance_payments(self):
 		frappe.db.set_value(
 			"Customer", "Test TCS Customer", "tax_withholding_category", "Cumulative Threshold TCS"
@@ -350,6 +351,7 @@ class TestTaxWithholdingCategory(FrappeTestCase):
 			d.reload()
 			d.cancel()
 
+	@change_settings("Accounts Settings", {"unlink_payment_on_cancellation_of_invoice": 1})
 	def test_tcs_on_allocated_advance_payments(self):
 		frappe.db.set_value(
 			"Customer", "Test TCS Customer", "tax_withholding_category", "Cumulative Threshold TCS"
@@ -361,8 +363,6 @@ class TestTaxWithholdingCategory(FrappeTestCase):
 		pe = create_payment_entry(
 			payment_type="Receive", party_type="Customer", party="Test TCS Customer", paid_amount=30000
 		)
-		pe.paid_from = "Debtors - _TC"
-		pe.paid_to = "Cash - _TC"
 		pe.submit()
 		vouchers.append(pe)
 
@@ -678,6 +678,65 @@ class TestTaxWithholdingCategory(FrappeTestCase):
 		pi2.cancel()
 		pi3.cancel()
 
+	def test_return_reverses_at_certificate_rate_and_gives_limit_back(self):
+		set_ldc_supplier_and_certificate()
+
+		# 50,000 at 2% uses up the limit and the remaining 20,000 is deducted at 10%
+		pi = create_purchase_invoice(supplier="Test LDC Supplier", rate=70000)
+		pi.submit()
+		self.assertEqual(pi.taxes_and_charges_deducted, 3000)
+
+		pi_return = create_purchase_invoice(
+			supplier="Test LDC Supplier", is_return=1, return_against=pi.name, qty=-1, rate=60000
+		)
+		pi_return.submit()
+		self.assertEqual(pi_return.taxes_and_charges_deducted, -2000)
+
+		next_pi = create_purchase_invoice(supplier="Test LDC Supplier", rate=20000)
+		next_pi.submit()
+		self.assertEqual(next_pi.taxes_and_charges_deducted, 400)
+
+	def test_return_reverses_certificate_deduction_made_by_a_later_invoice(self):
+		set_ldc_supplier_and_certificate()
+
+		# below the threshold, so it is deducted at 2% only through the next invoice
+		pi1 = create_purchase_invoice(supplier="Test LDC Supplier", rate=1500)
+		pi1.submit()
+		self.assertEqual(pi1.taxes_and_charges_deducted, 0)
+
+		pi2 = create_purchase_invoice(supplier="Test LDC Supplier", rate=5000)
+		pi2.submit()
+		self.assertEqual(pi2.taxes_and_charges_deducted, 130)
+
+		pi_return = create_purchase_invoice(
+			supplier="Test LDC Supplier", is_return=1, return_against=pi1.name, qty=-1, rate=1500
+		)
+		pi_return.submit()
+		self.assertEqual(pi_return.taxes_and_charges_deducted, -30)
+
+	def test_return_after_certificate_expiry_reverses_at_certificate_rate(self):
+		fiscal_year = get_fiscal_year(today(), company="_Test Company")
+		valid_upto = add_months(fiscal_year[1], 1)
+		set_ldc_supplier_and_certificate(valid_from=fiscal_year[1], valid_upto=valid_upto)
+
+		pi = create_purchase_invoice(
+			supplier="Test LDC Supplier", rate=10000, posting_date=fiscal_year[1], set_posting_time=True
+		)
+		pi.submit()
+		self.assertEqual(pi.taxes_and_charges_deducted, 200)
+
+		pi_return = create_purchase_invoice(
+			supplier="Test LDC Supplier",
+			is_return=1,
+			return_against=pi.name,
+			qty=-1,
+			rate=4000,
+			posting_date=add_days(valid_upto, 1),
+			set_posting_time=True,
+		)
+		pi_return.submit()
+		self.assertEqual(pi_return.taxes_and_charges_deducted, -80)
+
 	def test_ldc_at_0_rate(self):
 		frappe.db.set_value(
 			"Supplier",
@@ -848,6 +907,90 @@ class TestTaxWithholdingCategory(FrappeTestCase):
 		self.assertEqual(payment.taxes[0].tax_amount, 6000)
 		self.assertEqual(payment.taxes[0].allocated_amount, 6000)
 
+	def test_tds_on_journal_entry_for_supplier(self):
+		"""Test TDS deduction for Supplier in Debit Note"""
+		frappe.db.set_value(
+			"Supplier", "Test TDS Supplier", "tax_withholding_category", "Cumulative Threshold TDS"
+		)
+
+		jv = make_journal_entry_with_tax_withholding(
+			party_type="Supplier",
+			party="Test TDS Supplier",
+			voucher_type="Debit Note",
+			amount=50000,
+			save=False,
+		)
+		jv.apply_tds = 1
+		jv.tax_withholding_category = "Cumulative Threshold TDS"
+		jv.save()
+
+		# Again saving should not change tds amount
+		jv.user_remark = "Test TDS on Journal Entry for Supplier"
+		jv.save()
+		jv.submit()
+
+		# TDS = 50000 * 10% = 5000
+		self.assertEqual(len(jv.accounts), 3)
+
+		# Find TDS account row
+		tds_row = None
+		supplier_row = None
+		for row in jv.accounts:
+			if row.account == "TDS - _TC":
+				tds_row = row
+			elif row.party == "Test TDS Supplier":
+				supplier_row = row
+
+		self.assertEqual(tds_row.credit, 5000)
+		self.assertEqual(tds_row.debit, 0)
+
+		# Supplier amount should be reduced by TDS
+		self.assertEqual(supplier_row.credit, 45000)
+		jv.cancel()
+
+	def test_tcs_on_journal_entry_for_customer(self):
+		"""Test TCS collection for Customer in Credit Note"""
+		frappe.db.set_value(
+			"Customer", "Test TCS Customer", "tax_withholding_category", "Cumulative Threshold TCS"
+		)
+
+		# Create Credit Note with amount exceeding threshold
+		jv = make_journal_entry_with_tax_withholding(
+			party_type="Customer",
+			party="Test TCS Customer",
+			voucher_type="Credit Note",
+			amount=50000,
+			save=False,
+		)
+		jv.apply_tds = 1
+		jv.tax_withholding_category = "Cumulative Threshold TCS"
+		jv.save()
+
+		# Again saving should not change tds amount
+		jv.user_remark = "Test TCS on Journal Entry for Customer"
+		jv.save()
+		jv.submit()
+
+		# Assert TCS calculation (10% on amount above threshold of 30000)
+		self.assertEqual(len(jv.accounts), 3)
+
+		# Find TCS account row
+		tcs_row = None
+		customer_row = None
+		for row in jv.accounts:
+			if row.account == "TCS - _TC":
+				tcs_row = row
+			elif row.party == "Test TCS Customer":
+				customer_row = row
+
+		# TCS should be credited (liability to government)
+		self.assertEqual(tcs_row.credit, 2000)  # above threshold 20000*10%
+		self.assertEqual(tcs_row.debit, 0)
+
+		# Customer amount should be increased by TCS
+		self.assertEqual(customer_row.debit, 52000)
+		jv.cancel()
+
 
 def cancel_invoices():
 	purchase_invoices = frappe.get_all(
@@ -882,6 +1025,8 @@ def create_purchase_invoice(**args):
 			"posting_date": args.posting_date or today(),
 			"apply_tds": 0 if args.do_not_apply_tds else 1,
 			"supplier": args.supplier,
+			"is_return": args.is_return or 0,
+			"return_against": args.return_against,
 			"company": "_Test Company",
 			"taxes_and_charges": "",
 			"currency": "INR",
@@ -981,8 +1126,8 @@ def create_payment_entry(**args):
 			"party_type": args.party_type,
 			"party": args.party,
 			"company": "_Test Company",
-			"paid_from": "Cash - _TC",
-			"paid_to": "Creditors - _TC",
+			"paid_from": "Debtors - _TC" if args.payment_type == "Receive" else "Cash - _TC",
+			"paid_to": "Cash - _TC" if args.payment_type == "Receive" else "Creditors - _TC",
 			"paid_amount": args.paid_amount or 10000,
 			"received_amount": args.paid_amount or 10000,
 			"reference_no": args.reference_no or "12345",
@@ -994,6 +1139,88 @@ def create_payment_entry(**args):
 
 	pe.save()
 	return pe
+
+
+def make_journal_entry_with_tax_withholding(
+	party_type,
+	party,
+	voucher_type,
+	amount,
+	cost_center=None,
+	posting_date=None,
+	save=True,
+	submit=False,
+):
+	"""Helper function to create Journal Entry for tax withholding"""
+	if not cost_center:
+		cost_center = "_Test Cost Center - _TC"
+
+	jv = frappe.new_doc("Journal Entry")
+	jv.posting_date = posting_date or today()
+	jv.company = "_Test Company"
+	jv.voucher_type = voucher_type
+	jv.multi_currency = 0
+
+	if party_type == "Supplier":
+		# Debit Note: Expense Dr, Supplier Cr
+		expense_account = "Stock Received But Not Billed - _TC"
+		party_account = "Creditors - _TC"
+
+		jv.append(
+			"accounts",
+			{
+				"account": expense_account,
+				"cost_center": cost_center,
+				"debit_in_account_currency": amount,
+				"exchange_rate": 1,
+			},
+		)
+
+		jv.append(
+			"accounts",
+			{
+				"account": party_account,
+				"party_type": party_type,
+				"party": party,
+				"cost_center": cost_center,
+				"credit_in_account_currency": amount,
+				"exchange_rate": 1,
+			},
+		)
+	else:  # Customer
+		# Credit Note: Customer Dr, Income Cr
+		party_account = "Debtors - _TC"
+		income_account = "Sales - _TC"
+
+		jv.append(
+			"accounts",
+			{
+				"account": party_account,
+				"party_type": party_type,
+				"party": party,
+				"cost_center": cost_center,
+				"debit_in_account_currency": amount,
+				"exchange_rate": 1,
+			},
+		)
+
+		jv.append(
+			"accounts",
+			{
+				"account": income_account,
+				"cost_center": cost_center,
+				"credit_in_account_currency": amount,
+				"exchange_rate": 1,
+			},
+		)
+
+	if save or submit:
+		jv.insert()
+
+		if submit:
+			jv.submit()
+
+	return jv
 
 
 def create_records():
@@ -1236,6 +1463,24 @@ def create_lower_deduction_certificate(
 				"certificate_limit": limit,
 			}
 		).insert()
+
+
+def set_ldc_supplier_and_certificate(valid_from=None, valid_upto=None):
+	"""Link Test LDC Supplier to Test Service Category (10%) with a 2% certificate up to 50,000."""
+	frappe.db.set_value(
+		"Supplier",
+		"Test LDC Supplier",
+		{"tax_withholding_category": "Test Service Category", "pan": "ABCTY1234D"},
+	)
+	create_lower_deduction_certificate(
+		supplier="Test LDC Supplier",
+		certificate_no="1AE0423AAJ",
+		tax_withholding_category="Test Service Category",
+		tax_rate=2,
+		limit=50000,
+		valid_from=valid_from,
+		valid_upto=valid_upto,
+	)
 
 
 def make_pan_no_field():

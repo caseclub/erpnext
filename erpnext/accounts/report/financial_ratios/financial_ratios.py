@@ -104,7 +104,7 @@ def get_ratios_data(filters, period_list, years):
 				0,
 			],
 			[cogs, total_expense, "Cost of Goods Sold", year, expense, "Expense", {}, total_cogs],
-			[direct_expense, direct_expense, "Direct Expense", year, expense, "Expense", {}, 0],
+			[direct_expense, {}, "Direct Expense", year, expense, "Expense", {}, 0],
 			[net_sales, total_income, "Direct Income", year, income, "Income", {}, total_net_sales],
 		]:
 			update_balances(d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7])
@@ -120,19 +120,26 @@ def get_ratios_data(filters, period_list, years):
 def get_gl_data(filters, period_list, years):
 	data = {}
 
-	for d in [
-		["Asset", "Debit"],
-		["Liability", "Credit"],
-		["Income", "Credit"],
-		["Expense", "Debit"],
-	]:
-		data[frappe.scrub(d[0])] = get_data(
+	for root_type, balance_must_be in [["Asset", "Debit"], ["Liability", "Credit"]]:
+		data[frappe.scrub(root_type)] = get_data(
 			filters.company,
-			d[0],
-			d[1],
+			root_type,
+			balance_must_be,
 			period_list,
 			only_current_fiscal_year=False,
 			filters=filters,
+		)
+
+	# income and expense of each period only, as in the Profit and Loss Statement
+	for root_type, balance_must_be in [["Income", "Credit"], ["Expense", "Debit"]]:
+		data[frappe.scrub(root_type)] = get_data(
+			filters.company,
+			root_type,
+			balance_must_be,
+			period_list,
+			filters=filters,
+			accumulated_values=0,
+			ignore_closing_entries=True,
 		)
 
 	assets, liabilities, income, expense = (
@@ -147,9 +154,9 @@ def get_gl_data(filters, period_list, years):
 
 def add_liquidity_ratios(data, years, current_asset, current_liability, quick_asset):
 	precision = frappe.db.get_single_value("System Settings", "float_precision")
-	data.append({"ratio": "Liquidity Ratios"})
+	data.append({"ratio": _("Liquidity Ratios")})
 
-	ratio_data = [["Current Ratio", current_asset], ["Quick Ratio", quick_asset]]
+	ratio_data = [[_("Current Ratio"), current_asset], [_("Quick Ratio"), quick_asset]]
 
 	for d in ratio_data:
 		row = {
@@ -165,16 +172,16 @@ def add_solvency_ratios(
 	data, years, total_asset, total_liability, net_sales, cogs, total_income, total_expense
 ):
 	precision = frappe.db.get_single_value("System Settings", "float_precision")
-	data.append({"ratio": "Solvency Ratios"})
+	data.append({"ratio": _("Solvency Ratios")})
 
-	debt_equity_ratio = {"ratio": "Debt Equity Ratio"}
-	gross_profit_ratio = {"ratio": "Gross Profit Ratio"}
-	net_profit_ratio = {"ratio": "Net Profit Ratio"}
-	return_on_asset_ratio = {"ratio": "Return on Asset Ratio"}
-	return_on_equity_ratio = {"ratio": "Return on Equity Ratio"}
+	debt_equity_ratio = {"ratio": _("Debt Equity Ratio")}
+	gross_profit_ratio = {"ratio": _("Gross Profit Ratio")}
+	net_profit_ratio = {"ratio": _("Net Profit Ratio")}
+	return_on_asset_ratio = {"ratio": _("Return on Asset Ratio")}
+	return_on_equity_ratio = {"ratio": _("Return on Equity Ratio")}
 
 	for year in years:
-		profit_after_tax = flt(total_income.get(year)) + flt(total_expense.get(year))
+		profit_after_tax = flt(total_income.get(year)) - flt(total_expense.get(year))
 		share_holder_fund = flt(total_asset.get(year)) - flt(total_liability.get(year))
 
 		debt_equity_ratio[year] = calculate_ratio(total_liability.get(year), share_holder_fund, precision)
@@ -195,23 +202,21 @@ def add_solvency_ratios(
 
 def add_turnover_ratios(data, years, period_list, filters, total_asset, net_sales, cogs, direct_expense):
 	precision = frappe.db.get_single_value("System Settings", "float_precision")
-	data.append({"ratio": "Turnover Ratios"})
+	data.append({"ratio": _("Turnover Ratios")})
 
 	avg_data = {}
 	for d in ["Receivable", "Payable", "Stock"]:
-		avg_data[frappe.scrub(d)] = avg_ratio_balance("Receivable", period_list, precision, filters)
+		avg_data[frappe.scrub(d)] = avg_ratio_balance(d, period_list, precision, filters)
 
-	avg_debtors, avg_creditors, avg_stock = (
-		avg_data.get("receivable"),
-		avg_data.get("payable"),
-		avg_data.get("stock"),
-	)
+	avg_debtors, avg_stock = avg_data.get("receivable"), avg_data.get("stock")
+	# payables are credit balances
+	avg_creditors = {key: -flt(balance) for key, balance in avg_data.get("payable").items()}
 
 	ratio_data = [
-		["Fixed Asset Turnover Ratio", net_sales, total_asset],
-		["Debtor Turnover Ratio", net_sales, avg_debtors],
-		["Creditor Turnover Ratio", direct_expense, avg_creditors],
-		["Inventory Turnover Ratio", cogs, avg_stock],
+		[_("Fixed Asset Turnover Ratio"), net_sales, total_asset],
+		[_("Debtor Turnover Ratio"), net_sales, avg_debtors],
+		[_("Creditor Turnover Ratio"), direct_expense, avg_creditors],
+		[_("Inventory Turnover Ratio"), cogs, avg_stock],
 	]
 	for ratio in ratio_data:
 		row = {
@@ -236,8 +241,6 @@ def update_balances(
 	for entry in root_type_data:
 		if not entry.get("parent_account") and entry.get("is_group"):
 			total_dict[year] = entry[year]
-			if account_type == "Direct Expense":
-				total_dict[year] = entry[year] * -1
 
 		if root_type in ("Asset", "Liability"):
 			if entry.get("account_type") == account_type and entry.get("is_group"):
@@ -269,11 +272,13 @@ def avg_ratio_balance(account_type, period_list, precision, filters):
 			date=closing_date,
 			company=filters.company,
 			account_type=account_type,
+			in_account_currency=False,
 		)
 		opening_balance = get_balance_on(
 			date=opening_date,
 			company=filters.company,
 			account_type=account_type,
+			in_account_currency=False,
 		)
 		avg_ratio[period["key"]] = flt((flt(closing_balance) + flt(opening_balance)) / 2, precision=precision)
 
