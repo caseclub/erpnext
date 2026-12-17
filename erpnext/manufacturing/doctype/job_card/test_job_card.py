@@ -194,6 +194,32 @@ class TestJobCard(FrappeTestCase):
 		jc2.save()
 		self.assertTrue(jc2.name)
 
+	def test_time_log_that_crosses_a_log_of_another_job_card_is_an_overlap(self):
+		workstation = make_workstation(workstation_name=random_string(5)).name
+		jc1 = frappe.get_last_doc("Job Card", {"work_order": self.work_order.name})
+		jc1.workstation = workstation
+		jc1.append("time_logs", {"from_time": "2021-02-01 10:00:00", "to_time": "2021-02-01 12:00:00"})
+		jc1.save()
+
+		wo2 = make_wo_order_test_record(item="_Test FG Item 2", qty=2)
+
+		def log_on_second_card(from_time, to_time):
+			jc2 = frappe.get_last_doc("Job Card", {"work_order": wo2.name})
+			jc2.workstation = workstation
+			jc2.append("time_logs", {"from_time": from_time, "to_time": to_time})
+			jc2.save()
+
+		for from_time, to_time in [
+			("2021-02-01 09:00:00", "2021-02-01 11:00:00"),
+			("2021-02-01 11:00:00", "2021-02-01 13:00:00"),
+			("2021-02-01 09:00:00", "2021-02-01 13:00:00"),
+			("2021-02-01 10:30:00", "2021-02-01 11:30:00"),
+			("2021-02-01 10:00:00", "2021-02-01 12:00:00"),
+		]:
+			self.assertRaises(OverlapError, log_on_second_card, from_time, to_time)
+
+		log_on_second_card("2021-02-01 12:00:00", "2021-02-01 13:00:00")
+
 	def test_job_card_multiple_materials_transfer(self):
 		"Test transferring RMs separately against Job Card with multiple RMs."
 		self.transfer_material_against = "Job Card"
@@ -529,6 +555,34 @@ class TestJobCard(FrappeTestCase):
 		job_card.reload()
 		returned_item = job_card.get("items", {"item_code": return_entry.items[0].item_code})[0]
 		self.assertEqual(returned_item.transferred_qty, 1)
+
+	def test_return_components_finished_good_qty_within_returned_components(self):
+		self.transfer_material_against = "Job Card"
+		self.source_warehouse = "Stores - _TC"
+		self.generate_required_stock(self.work_order)
+
+		job_card = frappe.get_last_doc("Job Card", {"work_order": self.work_order.name})
+		make_stock_entry_from_jc(job_card.name).submit()
+
+		def make_partial_return():
+			return_entry = make_stock_return_entry(job_card.name)
+			return_entry.items = return_entry.items[:1]
+			return_entry.items[0].qty -= 1
+			return return_entry
+
+		return_entry = make_partial_return()
+		self.assertRaisesRegex(frappe.ValidationError, "returned components cover", return_entry.insert)
+
+		return_entry = make_partial_return()
+		returned_qty = return_entry.items[0].qty
+		return_entry.fg_completed_qty = flt(
+			2 * returned_qty / (returned_qty + 1), return_entry.precision("fg_completed_qty")
+		)
+		return_entry.insert()
+		return_entry.submit()
+
+		job_card.reload()
+		self.assertAlmostEqual(job_card.transferred_qty, 2 - return_entry.fg_completed_qty, places=6)
 
 	def test_cancel_transfer_after_components_returned(self):
 		self.transfer_material_against = "Job Card"
@@ -2472,6 +2526,25 @@ class TestJobCard(FrappeTestCase):
 		)
 
 	@change_settings("Manufacturing Settings", {"disable_capacity_planning": 1})
+	def test_job_card_inserted_without_items_gets_them(self):
+		workstation = make_jc_review_workstation()
+		operation = make_jc_review_operation(workstation)
+		raw_material = make_jc_review_item()
+		wo = make_jc_review_work_order(
+			make_jc_review_item(),
+			[{"item_code": raw_material, "qty": 1, "operation": operation}],
+			[{"operation": operation, "workstation": workstation, "time_in_mins": 60}],
+			transfer_material_against="Job Card",
+		)
+		job_card = reinsert_jc_review_job_card_without_items(get_jc_review_job_cards(wo.name)[0])
+
+		job_card.reload()
+		self.assertEqual(
+			[(row.item_code, row.stock_uom, row.item_group) for row in job_card.items],
+			[(raw_material, "Nos", "Products")],
+		)
+
+	@change_settings("Manufacturing Settings", {"disable_capacity_planning": 1})
 	def test_job_card_with_materials_partly_transferred_cannot_be_submitted(self):
 		workstation = make_jc_review_workstation()
 		operation = make_jc_review_operation(workstation)
@@ -2497,6 +2570,31 @@ class TestJobCard(FrappeTestCase):
 		job_card.reload()
 		job_card.append("time_logs", jc_review_log("2031-03-07 08:00:00", 60, 10))
 		self.assertRaisesRegex(frappe.ValidationError, "Materials needs to be transferred", job_card.submit)
+
+	@change_settings("Manufacturing Settings", {"disable_capacity_planning": 1})
+	def test_job_card_with_lowered_required_qty_can_be_submitted_after_its_transfer(self):
+		workstation = make_jc_review_workstation()
+		operation = make_jc_review_operation(workstation)
+		raw_material = make_jc_review_item()
+		make_stock_entry(item_code=raw_material, target="_Test Warehouse - _TC", qty=10, basic_rate=100)
+
+		wo = make_jc_review_work_order(
+			make_jc_review_item(),
+			[{"item_code": raw_material, "qty": 3, "operation": operation}],
+			[{"operation": operation, "workstation": workstation, "time_in_mins": 60}],
+			qty=1,
+			transfer_material_against="Job Card",
+		)
+		job_card = get_jc_review_job_cards(wo.name)[0]
+		job_card.items[0].required_qty = 2
+		job_card.save()
+		frappe.get_doc(make_stock_entry_from_jc(job_card.name)).submit()
+
+		job_card.reload()
+		job_card.append("time_logs", jc_review_log("2031-03-07 08:00:00", 60, 1))
+		job_card.submit()
+
+		self.assertEqual(job_card.docstatus, 1)
 
 	@change_settings("Manufacturing Settings", {"disable_capacity_planning": 1})
 	def test_job_card_with_fractional_material_can_be_submitted_after_full_transfer(self):
@@ -2920,6 +3018,34 @@ class TestJobCard(FrappeTestCase):
 		self.assertEqual(stock_entry.process_loss_qty, 2)
 		self.assertEqual([row.qty for row in stock_entry.items if row.item_code == "JC Loss Scrap"], [3])
 
+	@change_settings(
+		"Manufacturing Settings",
+		{"backflush_raw_materials_based_on": "BOM", "overproduction_percentage_for_work_order": 100},
+	)
+	def test_overproduction_past_job_card_qty_gets_no_job_card_scrap_items(self):
+		stock_entry = self.make_job_card_scrap_entry(completed_qty=10)
+		stock_entry.submit()
+		overproduction = frappe.get_doc(
+			make_stock_entry_for_work_order(stock_entry.work_order, "Manufacture", 1)
+		)
+		self.assertFalse([row for row in overproduction.items if row.item_code == "JC Loss Scrap"])
+
+	@change_settings(
+		"Manufacturing Settings",
+		{"backflush_raw_materials_based_on": "BOM", "overproduction_percentage_for_work_order": 100},
+	)
+	def test_overproduction_gets_only_the_job_card_scrap_items_left(self):
+		stock_entry = self.make_job_card_scrap_entry(completed_qty=10)
+		stock_entry.fg_completed_qty = 5
+		stock_entry.get_items()
+		stock_entry.submit()
+		# 5 left on the Job Card, 5 past it
+		overproduction = frappe.get_doc(
+			make_stock_entry_for_work_order(stock_entry.work_order, "Manufacture", 10)
+		)
+		# the Job Card recorded 3 and the first entry booked 2
+		self.assertEqual([row.qty for row in overproduction.items if row.item_code == "JC Loss Scrap"], [1])
+
 	def make_job_card_scrap_entry(self, completed_qty, process_loss_percentage=0):
 		"""Manufacture entry for 10 after a Job Card records 3 scrap."""
 		from erpnext.manufacturing.doctype.operation.test_operation import make_operation
@@ -3177,6 +3303,23 @@ def get_jc_review_job_cards(work_order):
 			"Job Card", filters={"work_order": work_order}, order_by="sequence_id, creation", pluck="name"
 		)
 	]
+
+
+def reinsert_jc_review_job_card_without_items(job_card):
+	"""Delete a mapped card and insert it again with only the fields an API caller sends."""
+	frappe.delete_doc("Job Card", job_card.name)
+	fields = (
+		"work_order",
+		"operation",
+		"operation_id",
+		"workstation",
+		"for_quantity",
+		"company",
+		"wip_warehouse",
+	)
+	return frappe.get_doc(
+		{"doctype": "Job Card", **{field: job_card.get(field) for field in fields}}
+	).insert()
 
 
 def make_jc_review_job_cards(workstation, count):

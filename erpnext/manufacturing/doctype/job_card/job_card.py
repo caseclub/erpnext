@@ -7,7 +7,7 @@ import frappe
 from frappe import _, bold
 from frappe.model.document import Document
 from frappe.model.mapper import get_mapped_doc
-from frappe.query_builder import Case, Criterion
+from frappe.query_builder import Case
 from frappe.query_builder.functions import IfNull, Max, Min, Sum
 from frappe.utils import (
 	add_days,
@@ -242,20 +242,7 @@ class JobCard(Document):
 				if d.to_time and get_datetime(d.from_time) > get_datetime(d.to_time):
 					frappe.throw(_("Row {0}: From time must be less than to time").format(d.idx))
 
-				self.validate_employee_time_overlap(d)
-
-				open_job_cards = []
-				if d.get("employee"):
-					open_job_cards = self.get_open_job_cards(d.get("employee"), workstation=self.workstation)
-
-				data = self.get_overlap_for(d, open_job_cards=open_job_cards, include_running=True)
-				if data:
-					frappe.throw(
-						_("Row {0}: From Time and To Time of {1} is overlapping with {2}").format(
-							d.idx, self.name, data.name
-						),
-						OverlapError,
-					)
+				self.validate_overlap_in_time_log(d)
 
 				if d.from_time and d.to_time:
 					d.time_in_mins = time_diff_in_hours(d.to_time, d.from_time) * 60
@@ -270,6 +257,24 @@ class JobCard(Document):
 
 		for row in self.sub_operations:
 			self.total_completed_qty += row.completed_qty
+
+	def validate_overlap_in_time_log(self, d):
+		self.validate_employee_time_overlap(d)
+		if not d.from_time:
+			return
+
+		open_job_cards = []
+		if d.get("employee"):
+			open_job_cards = self.get_open_job_cards(d.get("employee"), workstation=self.workstation)
+
+		data = self.get_overlap_for(d, open_job_cards=open_job_cards, include_running=True)
+		if data:
+			frappe.throw(
+				_("Row {0}: From Time and To Time of {1} is overlapping with {2}").format(
+					d.idx, self.name, data.name
+				),
+				OverlapError,
+			)
 
 	def validate_employee_time_overlap(self, d):
 		if not (d.get("employee") and d.from_time and d.to_time):
@@ -390,19 +395,15 @@ class JobCard(Document):
 		jc = frappe.qb.DocType("Job Card")
 		jctl = frappe.qb.DocType(doctype)
 
-		# a running time log has no To Time yet and keeps the workstation busy
-		to_time = (args.to_time or RUNNING_TIME_LOG_END) if include_running else args.to_time
-		time_conditions = [
-			((jctl.from_time < args.from_time) & (jctl.to_time > args.from_time)),
-			((jctl.from_time < to_time) & (jctl.to_time > to_time)),
-			((jctl.from_time >= args.from_time) & (jctl.to_time <= to_time)),
-		]
-		if include_running and args.from_time:
-			time_conditions.append(jctl.to_time.isnull() & (jc.docstatus == 0) & (jctl.from_time < to_time))
+		to_time = args.to_time or (RUNNING_TIME_LOG_END if include_running else args.from_time)
+		ends_after_start = jctl.to_time > args.from_time
+		if include_running:
+			ends_after_start |= jctl.to_time.isnull() & (jc.docstatus == 0)
 
 		query = (
 			frappe.qb.from_(jctl)
-			.from_(jc)
+			.inner_join(jc)
+			.on(jctl.parent == jc.name)
 			.select(
 				jc.name.as_("name"),
 				jctl.name.as_("row_name"),
@@ -412,8 +413,8 @@ class JobCard(Document):
 				jc.workstation_type,
 			)
 			.where(
-				(jctl.parent == jc.name)
-				& (Criterion.any(time_conditions))
+				(jctl.from_time < to_time)
+				& ends_after_start
 				& (jctl.name != f"{args.name or 'No Name'}")
 				& (jc.name != f"{args.parent or 'No Name'}")
 				& (jc.docstatus < 2)
@@ -706,8 +707,14 @@ class JobCard(Document):
 		)
 
 	def reset_required_items(self):
-		"""Rescale the items' Required Qty to a changed For Quantity."""
-		if self.is_new() or not self.items or not self.has_value_changed("for_quantity"):
+		"""Fill the items of a new card sent without them, as the form does, and rescale the items'
+		Required Qty to a changed For Quantity."""
+		if self.is_new():
+			if not self.items:
+				self.set_required_items()
+			return
+
+		if not self.items or not self.has_value_changed("for_quantity"):
 			return
 
 		self.set_required_items()
@@ -772,12 +779,16 @@ class JobCard(Document):
 			row.required_qty = max(required_qty, flt(row.transferred_qty))
 			return
 
+		# Rows added in validate miss the link fetches, so set the fetched fields here.
+		item = frappe.get_cached_value("Item", d.item_code, ["stock_uom", "item_group"], as_dict=True)
 		self.append(
 			"items",
 			{
 				"item_code": d.item_code,
 				"source_warehouse": d.source_warehouse,
-				"uom": frappe.db.get_value("Item", d.item_code, "stock_uom"),
+				"uom": item.stock_uom,
+				"stock_uom": item.stock_uom,
+				"item_group": item.item_group,
 				"item_name": d.item_name,
 				"description": d.description,
 				"required_qty": required_qty,
@@ -822,12 +833,23 @@ class JobCard(Document):
 			)
 
 	def has_short_transferred_material(self):
+		"""A material moved below both the card's share and its rows' editable Required Qty."""
+		precision = self.precision("transferred_qty", "items")
+		short_rows = {}
+		for row in self.items:
+			is_short = flt(row.transferred_qty, precision) < flt(row.required_qty, precision)
+			short_rows[row.item_code] = short_rows.get(row.item_code) or is_short
+
+		return any(short_rows.get(item_code, True) for item_code in self.get_items_short_of_share())
+
+	def get_items_short_of_share(self):
+		"""Materials of the card's operation moved below the card's share of the Work Order."""
 		if not (self.work_order and flt(self.for_quantity)):
-			return False
+			return set()
 
 		wo_qty = flt(frappe.db.get_value("Work Order", self.work_order, "qty"))
 		if not wo_qty:
-			return False
+			return set()
 
 		wo_items = frappe.get_all(
 			"Work Order Item",
@@ -844,11 +866,12 @@ class JobCard(Document):
 		)
 		other_job_cards_qty = self.get_other_job_cards_qty()
 		precision = self.precision("transferred_qty", "items")
+		short_items = set()
 		for row in wo_items:
 			expected = self.get_required_qty(row, wo_qty, other_job_cards_qty)
 			if flt(transferred.get(row.item_code), precision) < flt(expected, precision):
-				return True
-		return False
+				short_items.add(row.item_code)
+		return short_items
 
 	def validate_job_card(self):
 		if self.work_order and frappe.get_cached_value("Work Order", self.work_order, "status") == "Stopped":

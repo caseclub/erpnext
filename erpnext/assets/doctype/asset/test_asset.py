@@ -5,7 +5,7 @@ import unittest
 from itertools import product
 
 import frappe
-from frappe.tests.utils import FrappeTestCase
+from frappe.tests.utils import FrappeTestCase, change_settings
 from frappe.utils import (
 	add_days,
 	add_months,
@@ -41,6 +41,7 @@ from erpnext.assets.doctype.asset_depreciation_schedule.asset_depreciation_sched
 	get_depreciation_amount,
 )
 from erpnext.controllers.sales_and_purchase_return import make_return_doc
+from erpnext.stock.doctype.item.test_item import make_item
 from erpnext.stock.doctype.purchase_receipt.purchase_receipt import (
 	make_purchase_invoice as make_invoice,
 )
@@ -70,6 +71,55 @@ class AssetSetup(unittest.TestCase):
 
 
 class TestAsset(AssetSetup):
+	def test_asset_sold_must_belong_to_the_invoiced_item(self):
+		from erpnext.accounts.doctype.sales_invoice.test_sales_invoice import create_sales_invoice
+
+		create_fixed_asset_item("_Test Other Sold Asset Item")
+		asset = create_asset(item_code="Macbook Pro", submit=1)
+		sale = create_sales_invoice(
+			item_code="_Test Other Sold Asset Item", asset=asset.name, qty=1, rate=100, do_not_save=1
+		)
+		self.assertRaises(frappe.ValidationError, sale.insert)
+
+	def test_salvage_percentage_and_value_stay_in_step(self):
+		asset = create_asset(
+			calculate_depreciation=1,
+			gross_purchase_amount=100000,
+			expected_value_after_useful_life=10000,
+			available_for_use_date="2026-01-01",
+			purchase_date="2026-01-01",
+			depreciation_start_date="2026-12-31",
+		)
+		self.assertEqual(asset.finance_books[0].salvage_value_percentage, 10)
+
+		asset.finance_books[0].salvage_value_percentage = 20
+		asset.save()
+		self.assertEqual(asset.finance_books[0].expected_value_after_useful_life, 20000)
+
+		asset.finance_books[0].salvage_value_percentage = 0
+		asset.save()
+		self.assertEqual(asset.finance_books[0].expected_value_after_useful_life, 0)
+
+		asset.finance_books[0].salvage_value_percentage = 12.34
+		asset.finance_books[0].expected_value_after_useful_life = 12345
+		asset.save()
+		self.assertEqual(asset.finance_books[0].salvage_value_percentage, 12.34)
+
+		asset.gross_purchase_amount = asset.purchase_amount = 10
+		asset.finance_books[0].expected_value_after_useful_life = 1.23
+		asset.save()
+		self.assertEqual(asset.finance_books[0].salvage_value_percentage, 12.34)
+
+		asset.gross_purchase_amount = asset.purchase_amount = 20
+		asset.finance_books[0].expected_value_after_useful_life = 3
+		asset.save()
+		self.assertEqual(asset.finance_books[0].salvage_value_percentage, 15)
+
+		asset.gross_purchase_amount = asset.purchase_amount = 30
+		asset.finance_books[0].expected_value_after_useful_life = 0
+		asset.save()
+		self.assertEqual(asset.finance_books[0].salvage_value_percentage, 0)
+
 	def test_asset_category_is_fetched(self):
 		"""Tests if the Item's Asset Category value is assigned to the Asset, if the field is empty."""
 
@@ -78,6 +128,33 @@ class TestAsset(AssetSetup):
 		asset.save()
 
 		self.assertEqual(asset.asset_category, "Computers")
+
+	def test_finance_books_are_fetched_when_depreciation_is_enabled_on_a_draft(self):
+		category = frappe.copy_doc(frappe.get_doc("Asset Category", "Computers"))
+		category.asset_category_name = "_Test Computers With Finance Book"
+		category.append(
+			"finance_books",
+			{
+				"depreciation_method": "Straight Line",
+				"total_number_of_depreciations": 3,
+				"frequency_of_depreciation": 3,
+			},
+		)
+		category.insert(ignore_if_duplicate=True)
+
+		# Asset.asset_category is fetched from the item, so the item must use this category
+		item = make_item(
+			"_Test Asset Item With Finance Book",
+			{"is_stock_item": 0, "is_fixed_asset": 1, "asset_category": category.name},
+		)
+
+		asset = create_asset(item_code=item.name, asset_category=category.name)
+		asset.calculate_depreciation = 1
+		asset.save()
+
+		self.assertEqual(len(asset.finance_books), 1)
+		self.assertEqual(asset.finance_books[0].total_number_of_depreciations, 3)
+		self.assertTrue(get_asset_depr_schedule_doc(asset.name, "Draft"))
 
 	def test_gross_purchase_amount_is_mandatory(self):
 		asset = create_asset(item_code="Macbook Pro", do_not_save=1)
@@ -1200,6 +1277,41 @@ class TestAsset(AssetSetup):
 			):
 				self.assertRaises(frappe.PermissionError, method, *args)
 
+	def test_accounts_user_can_submit_and_cancel_asset_with_receipt_movement(self):
+		from erpnext.assets.doctype.asset_movement.test_asset_movement import create_asset_movement
+
+		accounts_user = make_fenced_user("asset-au@example.com", ["Accounts User"])
+		with as_user(accounts_user):
+			asset = create_asset(submit=1)
+			movement = frappe.db.get_value("Asset Movement Item", {"asset": asset.name}, "parent")
+			self.assertEqual(frappe.db.get_value("Asset Movement", movement, "docstatus"), 1)
+
+			asset.cancel()
+
+		self.assertEqual(frappe.db.get_value("Asset", asset.name, "docstatus"), 2)
+		self.assertEqual(frappe.db.get_value("Asset Movement", movement, "docstatus"), 2)
+
+		# movements made by a user still need Asset Movement rights: a Receipt shared with
+		# another asset, and a Transfer of this asset alone
+		if not frappe.db.exists("Location", "Test Location 2"):
+			frappe.get_doc({"doctype": "Location", "location_name": "Test Location 2"}).insert()
+
+		for purpose, shared in (("Receipt", True), ("Transfer", False)):
+			asset, other_asset = create_asset(submit=1), create_asset(submit=1)
+			moved_assets = [asset.name, other_asset.name] if shared else [asset.name]
+			movement = create_asset_movement(
+				purpose=purpose,
+				company="_Test Company",
+				assets=[{"asset": name, "target_location": "Test Location 2"} for name in moved_assets],
+			)
+			asset.reload()
+			with as_user(accounts_user):
+				self.assertRaises(frappe.PermissionError, asset.cancel)
+
+			self.assertEqual(frappe.db.get_value("Asset Movement", movement.name, "docstatus"), 1, purpose)
+			for name in moved_assets:
+				self.assertEqual(frappe.db.get_value("Asset", name, "location"), "Test Location 2", purpose)
+
 	def test_asset_sale_validations(self):
 		from erpnext.accounts.doctype.sales_invoice.test_sales_invoice import create_sales_invoice
 
@@ -1951,6 +2063,74 @@ class TestDepreciationBasics(AssetSetup):
 		asset_depr_schedule_doc_3 = get_asset_depr_schedule_doc(asset.name, "Active", "Test Finance Book 3")
 		asset_depr_schedule_doc_3.clear_depr_schedule()
 		self.assertEqual(len(asset_depr_schedule_doc_3.get("depreciation_schedule")), 0)
+
+	def test_post_depreciation_entries_for_other_finance_books_after_first_book_ends(self):
+		asset = create_asset(item_code="Macbook Pro", available_for_use_date="2019-12-31", do_not_save=1)
+
+		asset.calculate_depreciation = 1
+		for finance_book, total_number_of_depreciations in (
+			("Test Finance Book 1", 3),
+			("Test Finance Book 2", 6),
+		):
+			asset.append(
+				"finance_books",
+				{
+					"finance_book": finance_book,
+					"depreciation_method": "Straight Line",
+					"frequency_of_depreciation": 1,
+					"total_number_of_depreciations": total_number_of_depreciations,
+					"expected_value_after_useful_life": 10000,
+					"depreciation_start_date": "2020-01-31",
+				},
+			)
+		asset.submit()
+
+		post_depreciation_entries(date="2020-03-31")
+		asset.load_from_db()
+		self.assertEqual(asset.status, "Fully Depreciated")
+
+		post_depreciation_entries(date="2020-06-30")
+
+		depr_schedule = get_depr_schedule(asset.name, "Active", "Test Finance Book 2")
+		self.assertEqual(len(depr_schedule), 6)
+		self.assertTrue(all(d.journal_entry for d in depr_schedule))
+
+	@change_settings("Accounts Settings", {"book_asset_depreciation_entry_automatically": 1})
+	def test_no_depreciation_posted_after_manual_depreciation_entry_writes_off_asset(self):
+		asset = create_asset(
+			item_code="Macbook Pro",
+			calculate_depreciation=1,
+			available_for_use_date="2019-12-31",
+			depreciation_start_date="2020-01-31",
+			frequency_of_depreciation=1,
+			total_number_of_depreciations=12,
+			submit=1,
+		)
+		post_depreciation_entries(date="2020-06-30")
+		asset.load_from_db()
+
+		jv = make_journal_entry(
+			"_Test Depreciations - _TC",
+			"_Test Accumulated Depreciations - _TC",
+			asset.finance_books[0].value_after_depreciation,
+			posting_date="2020-07-15",
+			save=False,
+		)
+		for d in jv.accounts:
+			d.reference_type = "Asset"
+			d.reference_name = asset.name
+		jv.voucher_type = "Depreciation Entry"
+		jv.submit()
+
+		asset.load_from_db()
+		self.assertEqual(asset.status, "Fully Depreciated")
+
+		post_depreciation_entries(date="2020-12-31")
+
+		asset.load_from_db()
+		self.assertEqual(asset.finance_books[0].value_after_depreciation, 0)
+		depr_schedule = get_depr_schedule(asset.name, "Active")
+		self.assertFalse(any(d.journal_entry for d in depr_schedule[6:]))
 
 	def test_depreciation_schedules_are_set_up_for_multiple_finance_books(self):
 		asset = create_asset(item_code="Macbook Pro", available_for_use_date="2019-12-31", do_not_save=1)
