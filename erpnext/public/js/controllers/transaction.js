@@ -894,9 +894,11 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 			else {
 				// Replace all occurences of comma with line feed
 				item.serial_no = item.serial_no.replace(/,/g, '\n');
-				item.conversion_factor = item.conversion_factor || 1;
+				if (!item.conversion_factor && (!item.uom || item.uom === item.stock_uom)) {
+					item.conversion_factor = 1;
+				}
 				refresh_field("serial_no", item.name, item.parentfield);
-				if (!doc.is_return) {
+				if (!doc.is_return && item.conversion_factor) {
 					setTimeout(() => {
 						me.update_qty(cdt, cdn);
 					}, 3000);
@@ -1506,14 +1508,19 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 		var me = this;
 		var item = frappe.get_doc(cdt, cdn);
 		if(item.item_code && item.uom) {
+			const { item_code, uom } = item;
+			const is_current = () => item.item_code === item_code && item.uom === uom;
 			return this.frm.call({
 				method: "erpnext.stock.get_item_details.get_conversion_factor",
 				args: {
-					item_code: item.item_code,
-					uom: item.uom
+					item_code: item_code,
+					uom: uom,
+					throw_if_missing: 1,
 				},
+				// ignore a response for an item or uom the row no longer has
+				error: () => is_current() && frappe.model.set_value(cdt, cdn, "conversion_factor", 0),
 				callback: function(r) {
-					if(!r.exc) {
+					if(!r.exc && is_current()) {
 						frappe.model.set_value(cdt, cdn, 'conversion_factor', r.message.conversion_factor);
 						frappe.run_serially([
 							() => me.apply_price_list(item, true),
@@ -2051,12 +2058,6 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 					"discount_percentage" : d.discount_percentage,
 					"discount_amount" : d.discount_amount,
 				});
-
-				// if doctype is Quotation Item / Sales Order Iten then add Margin Type and rate in item_list
-				if (in_list(["Quotation Item", "Sales Order Item", "Delivery Note Item", "Sales Invoice Item",  "Purchase Invoice Item", "Purchase Order Item", "Purchase Receipt Item"]), d.doctype) {
-					item_list[0]["margin_type"] = d.margin_type;
-					item_list[0]["margin_rate_or_amount"] = d.margin_rate_or_amount;
-				}
 			}
 		};
 
@@ -3000,13 +3001,17 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 	setup_accounting_dimension_triggers() {
 		frappe.call({
 			method: "erpnext.accounts.doctype.accounting_dimension.accounting_dimension.get_dimensions_for_user",
-			callback: function (r) {
+			callback: (r) => {
 				if (r.message && r.message[0]) {
 					let dimensions = r.message[0].map((d) => d.fieldname);
 					dimensions.forEach((dim) => {
-						// nosemgrep: frappe-semgrep-rules.rules.frappe-cur-frm-usage
-						cur_frm.cscript[dim] = function (doc, cdt, cdn) {
+						// A dimension can reuse a standard fieldname, e.g. customer; keep that field's own handler
+						const existing = this.frm.cscript[dim];
+						this.frm.cscript[dim] = function (doc, cdt, cdn) {
 							erpnext.utils.copy_value_in_all_rows(doc, cdt, cdn, "items", dim);
+							if (!frappe.meta.get_docfield(cdt, dim)?.is_custom_field) {
+								return existing?.call(this, doc, cdt, cdn);
+							}
 						};
 					});
 				}

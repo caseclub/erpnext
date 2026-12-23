@@ -115,7 +115,11 @@ erpnext.accounts.SalesInvoiceController = class SalesInvoiceController extends (
 				cur_frm.page.set_inner_btn_group_as_primary(__("Create"));
 			}
 
-			if (cint(doc.update_stock) != 1 && frappe.model.can_create("Delivery Note")) {
+			if (
+				cint(doc.update_stock) != 1 &&
+				!doc.is_debit_note &&
+				frappe.model.can_create("Delivery Note")
+			) {
 				// show Make Delivery Note button only if Sales Invoice is not created from Delivery Note
 				var from_delivery_note = false;
 				from_delivery_note = cur_frm.doc.items.some(function (item) {
@@ -565,13 +569,13 @@ erpnext.accounts.SalesInvoiceController = class SalesInvoiceController extends (
 		});
 	}
 
-	asset(frm, cdt, cdn) {
+	asset(doc, cdt, cdn) {
 		var row = locals[cdt][cdn];
 		if (row.asset) {
 			frappe.call({
-				method: erpnext.assets.doctype.asset.depreciation.get_disposal_account_and_cost_center,
+				method: "erpnext.assets.doctype.asset.depreciation.get_disposal_account_and_cost_center",
 				args: {
-					company: frm.doc.company,
+					company: doc.company,
 				},
 				callback: function (r, rt) {
 					frappe.model.set_value(cdt, cdn, "income_account", r.message[0]);
@@ -1028,6 +1032,7 @@ frappe.ui.form.on("Sales Invoice", {
 		if (!Object.prototype.hasOwnProperty.call(kwargs, "project") && frm.doc.project) {
 			kwargs.project = frm.doc.project;
 		}
+		kwargs.customer = frm.doc.customer;
 
 		const timesheets = await frm.events.get_timesheet_data(frm, kwargs);
 

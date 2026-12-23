@@ -229,11 +229,17 @@ class StockEntry(StockController):
 		from erpnext.stock.doctype.putaway_rule.putaway_rule import _apply_putaway_rule
 
 		self.clear_links_hidden_for_purpose()
+		self.set_bom_from_work_order()
 
 		apply_rule = self.apply_putaway_rule and (self.purpose in ["Material Transfer", "Material Receipt"])
 
 		if self.get("items") and apply_rule:
 			_apply_putaway_rule(self.doctype, self.get("items"), self.company, purpose=self.purpose)
+
+		if self.cost_center:
+			for item in self.items:
+				if not item.cost_center:
+					item.cost_center = self.cost_center
 
 		self.set_allow_alternative_item()
 
@@ -245,6 +251,14 @@ class StockEntry(StockController):
 		if self.purpose not in FROM_BOM_PURPOSES:
 			self.from_bom = 0
 			self.bom_no = None
+
+	def set_bom_from_work_order(self):
+		"""The form locks the BOM to the Work Order's; a Job Card brings its own."""
+		if self.job_card or not self.work_order:
+			return
+
+		if bom_no := frappe.db.get_value("Work Order", self.work_order, "bom_no"):
+			self.bom_no = bom_no
 
 	def set_allow_alternative_item(self):
 		"""Raw materials of a work order can be swapped only when both the work order and the item allow it."""
@@ -283,6 +297,7 @@ class StockEntry(StockController):
 		self.validate_customer_provided_item()
 		self.set_transfer_qty()
 		self.validate_warehouse_of_sabb()
+		self.validate_material_consumption_enabled()
 		self.validate_work_order()
 		self.validate_qty_against_transferred_qty()
 		self.validate_returned_qty_within_work_order()
@@ -1213,6 +1228,13 @@ class StockEntry(StockController):
 		elif self.purpose != "Material Transfer":
 			self.work_order = None
 
+	def validate_material_consumption_enabled(self):
+		# with it off, Manufacture does not account for consumption entries
+		if self.purpose == "Material Consumption for Manufacture" and not frappe.db.get_single_value(
+			"Manufacturing Settings", "material_consumption"
+		):
+			frappe.throw(_("Material Consumption is not set in Manufacturing Settings."))
+
 	def validate_qty_against_transferred_qty(self):
 		"""Once material is transferred to the Work Order, refuse to manufacture more than it covers,
 		so BOM backflush does not take other orders' stock from the shared WIP warehouse."""
@@ -1410,6 +1432,47 @@ class StockEntry(StockController):
 				),
 				title=_("Excess Return"),
 			)
+
+		self.validate_returned_fg_qty_within_components(transferred_qty)
+
+	def validate_returned_fg_qty_within_components(self, transferred_qty):
+		"""A Job Card return's Finished Good Quantity cannot be more than its returned components cover."""
+		returned_qty_by_job_card_item = self.get_returned_qty_by_job_card_item()
+		if not returned_qty_by_job_card_item:
+			return
+
+		precision = self.precision("fg_completed_qty")
+		covered_qty = flt(
+			max(
+				flt(transferred_qty) * returned_qty / item_transferred_qty
+				for returned_qty, item_transferred_qty in returned_qty_by_job_card_item.values()
+			),
+			precision,
+		)
+		if flt(self.fg_completed_qty, precision) > covered_qty:
+			frappe.throw(
+				_(
+					"Finished Good Quantity {0} is more than the {1} that the returned components cover. Set it to {1} or less."
+				).format(flt(self.fg_completed_qty), covered_qty),
+				title=_("Excess Return"),
+			)
+
+	def get_returned_qty_by_job_card_item(self) -> dict:
+		"""Returned stock qty and transferred qty per Job Card Item of the return."""
+		item_transferred_qty = dict(
+			frappe.get_all(
+				"Job Card Item",
+				filters={"parent": self.job_card, "parenttype": "Job Card"},
+				fields=["name", "transferred_qty"],
+				as_list=True,
+			)
+		)
+		returned_qty = defaultdict(float)
+		for row in self.items:
+			if flt(item_transferred_qty.get(row.job_card_item)):
+				returned_qty[row.job_card_item] += flt(row.qty) * flt(row.conversion_factor or 1)
+
+		return {name: (qty, flt(item_transferred_qty[name])) for name, qty in returned_qty.items()}
 
 	def validate_returned_qty_within_subcontracting_order(self):
 		"""A Return of Components takes back at most what the order still has at the supplier."""
@@ -2162,7 +2225,9 @@ class StockEntry(StockController):
 				"voucher_type": self.doctype,
 				"voucher_no": self.name,
 				"company": self.company,
-				"allow_zero_valuation": item.allow_zero_valuation_rate,
+				# a mapped row is rated before validate flags it as customer provided
+				"allow_zero_valuation": item.allow_zero_valuation_rate
+				or frappe.get_cached_value("Item", item.item_code, "is_customer_provided_item"),
 				"serial_and_batch_bundle": item.serial_and_batch_bundle,
 				"voucher_detail_no": item.name,
 				"batch_no": item.batch_no,
@@ -3838,7 +3903,9 @@ class StockEntry(StockController):
 			item.from_warehouse = ""
 			item.is_scrap_item = 1
 
+		precision = frappe.get_precision("Stock Entry Detail", "qty")
 		for row in self.get_scrap_items_from_job_card():
+			row.stock_qty = flt(row.stock_qty, precision)
 			if row.stock_qty <= 0:
 				continue
 
@@ -3900,11 +3967,16 @@ class StockEntry(StockController):
 			- flt(self.pro_doc.produced_qty)
 			+ max(get_upstream_process_loss(self.pro_doc) - flt(self.pro_doc.process_loss_qty), 0)
 		)
+		# overproduction past the Job Card's completed qty has no recorded output left
+		if flt(pending_qty, self.precision("fg_completed_qty")) <= 0:
+			return []
 
 		used_scrap_items = self.get_used_scrap_items()
+		# the part made past the Job Card's completed qty has no recorded output
+		covered_qty = min(flt(self.fg_completed_qty), flt(pending_qty))
 		for row in scrap_items:
 			row.stock_qty -= flt(used_scrap_items.get(row.item_code))
-			row.stock_qty = (row.stock_qty) * flt(self.fg_completed_qty) / flt(pending_qty)
+			row.stock_qty = (row.stock_qty) * covered_qty / flt(pending_qty)
 
 			if used_scrap_items.get(row.item_code):
 				used_scrap_items[row.item_code] -= row.stock_qty
